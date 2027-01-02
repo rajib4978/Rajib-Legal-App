@@ -7,7 +7,10 @@ from docx.shared import Pt, Inches
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE_DIR, "data")
+DATA_DIR = os.environ.get("RAJIB_DATA") or os.path.join(os.path.expanduser("~"), "RajibAssistantData")
+OLD_DATA = os.path.join(BASE_DIR, "data")
+if not os.path.exists(os.path.join(DATA_DIR, "rajib_assistant.db")) and os.path.exists(os.path.join(OLD_DATA, "rajib_assistant.db")):
+    import shutil; shutil.copytree(OLD_DATA, DATA_DIR, dirs_exist_ok=True)
 OUT_DIR = os.path.join(BASE_DIR, "generated_docs")
 os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(OUT_DIR, exist_ok=True)
@@ -76,6 +79,26 @@ def offline_legal_engine(prompt):
             "আইনি তথ্য, ধারা, নজির বা আদালতে দাখিলযোগ্য খসড়া অনুমান করে তৈরি করা হয়নি। "
             "Ollama ইনস্টল করে একটি মডেল চালু করুন অথবা অনুমোদিত AI provider-এর API key দিন।")
 
+LAST_ERRS = []
+try:  # Mac/Android-এ সার্টিফিকেট ত্রুটি এড়াতে
+    import ssl, certifi
+    _ctx = ssl.create_default_context(); _ctx.load_verify_locations(certifi.where())
+    urllib.request.install_opener(urllib.request.build_opener(urllib.request.HTTPSHandler(context=_ctx)))
+except Exception: pass
+def explain(e):
+    for key, msg in (("CERTIFICATE", "সার্টিফিকেট সমস্যা"), ("401", "API key ভুল"), ("403", "অনুমতি নেই বা key ভুল"), ("API key not valid", "API key ভুল"), ("400", "অনুরোধ বা key গ্রহণ হয়নি"), ("404", "মডেল পাওয়া যায়নি"), ("429", "ফ্রি কোটা শেষ"), ("Connection refused", "সেবাটি চালু নেই"), ("urlopen error", "ইন্টারনেট সংযোগ হয়নি"), ("timed out", "সময় শেষ")):
+        if key in e: return msg + " — " + e[:150]
+    return e[:180]
+def test_ai():
+    names = ["gemini", "groq", "openrouter", "ollama", "openai", "claude"]
+    keys = {"gemini": "gemini_key", "groq": "groq_key", "openrouter": "or_key", "openai": "oai_key", "claude": "cld_key"}
+    out = []
+    for n in names:
+        if n in keys and not get_setting(keys[n]): out.append(n + ": key দেওয়া নেই"); continue
+        _AI_COOLDOWN.clear(); LAST_ERRS.clear(); used = []
+        ask_ai("শুধু OK লেখো", skip=tuple(x for x in names if x != n), used=used)
+        out.append(n + (": ✅ চালু" if used else ": ❌ " + (" | ".join(explain(x) for x in LAST_ERRS[-1:]) or "চেষ্টা হয়নি (সেটিংসে বন্ধ, অথবা মডেল নেই)")))
+    return "\n".join(out)
 def ask_ai(prompt, image_b64=None, mime_type="image/jpeg", skip=(), used=None):
     gem_key = os.environ.get("GEMINI_API_KEY") or get_setting("gemini_key")
     oai_key = os.environ.get("OPENAI_API_KEY") or get_setting("oai_key")
@@ -96,7 +119,7 @@ def ask_ai(prompt, image_b64=None, mime_type="image/jpeg", skip=(), used=None):
         if not cld_key or (image_b64 and not mime_type.startswith("image/")): return None
         try:
             content = [{"type": "image", "source": {"type": "base64", "media_type": mime_type, "data": image_b64}}, {"type": "text", "text": prompt}] if image_b64 else prompt
-            req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=json.dumps({"model": "claude-3-7-sonnet-latest", "max_tokens": 4096, "messages": [{"role": "user", "content": content}]}).encode(), headers={"Content-Type": "application/json", "x-api-key": cld_key, "anthropic-version": "2023-06-01"})
+            req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=json.dumps({"model": "claude-sonnet-5-6", "max_tokens": 4096, "messages": [{"role": "user", "content": content}]}).encode(), headers={"Content-Type": "application/json", "x-api-key": cld_key, "anthropic-version": "2023-06-01"})
             with urllib.request.urlopen(req, timeout=90) as resp: return json.loads(resp.read())["content"][0]["text"]
         except Exception as e: errs.append(f"Claude: {e}")
 
@@ -121,7 +144,7 @@ def ask_ai(prompt, image_b64=None, mime_type="image/jpeg", skip=(), used=None):
     def try_groq():
         if not groq_key or image_b64: return None
         try:
-            req = urllib.request.Request("https://api.groq.com/openai/v1/chat/completions", data=json.dumps({"model": "llama-3.3-70b-versatile", "messages": [{"role": "user", "content": prompt}]}).encode(), headers={"Content-Type": "application/json", "Authorization": f"Bearer {groq_key}"})
+            req = urllib.request.Request("https://api.groq.com/openai/v1/chat/completions", data=json.dumps({"model": "openai/gpt-oss-120b", "messages": [{"role": "user", "content": prompt}]}).encode(), headers={"Content-Type": "application/json", "User-Agent": "RajibAssistant/1.0", "Authorization": f"Bearer {groq_key}"})
             with urllib.request.urlopen(req, timeout=60) as resp: return json.loads(resp.read())["choices"][0]["message"]["content"]
         except Exception as e: errs.append(f"Groq: {e}")
 
@@ -165,6 +188,7 @@ def ask_ai(prompt, image_b64=None, mime_type="image/jpeg", skip=(), used=None):
             return ans
         # Rate limit / exhausted quota errors are skipped for one hour, so the
         # next request starts with another provider instead of repeatedly failing.
+        LAST_ERRS.extend(errs[err_count:]); del LAST_ERRS[:-8]
         own_errors = " ".join(errs[err_count:]).lower()
         if any(token in own_errors for token in ("429", "quota", "rate limit", "resource_exhausted", "too many requests", "insufficient_quota")):
             _AI_COOLDOWN[pname] = now + 3600
@@ -172,10 +196,11 @@ def ask_ai(prompt, image_b64=None, mime_type="image/jpeg", skip=(), used=None):
 
 MARK = "=== যাচাই প্রতিবেদন (Word ফাইলে যাবে না) ==="
 def verified_draft(task, b64=None, mime="image/jpeg"):
-    used1=[]
+    task = "অত্যাবশ্যক তথ্য (পক্ষ, তারিখ, অভিযোগ পাঠানোর তারিখ ইত্যাদি) না থাকলে খসড়া না লিখে 'প্রশ্ন:' দিয়ে সেগুলো জিজ্ঞেস করো।\n" + task
+    used1=[]; LAST_ERRS.clear(); _AI_COOLDOWN.clear()
     draft=ask_ai(task,b64,mime,used=used1)
     if not used1:
-        return "[খসড়া তৈরি হয়নি: কোনো AI সংযোগ পাওয়া যায়নি। Ollama বা AI provider সেটিংস যাচাই করুন।]"
+        return "[খসড়া তৈরি হয়নি]\nকারণ:\n" + ("\n".join(explain(x) for x in LAST_ERRS) or "কোনো API key দেওয়া নেই এবং Ollama চালু নেই।")
     review_prompt=("তুমি প্রথম খসড়ার কঠোর দ্বিতীয়-ধাপ পর্যালোচক। তথ্য ও নথির সঙ্গে অসামঞ্জস্য, ভুল/অনিশ্চিত ধারা-বিধি-ফরম, এখতিয়ার, তামাদি, প্রার্থনা, পক্ষের পরিচয়, অঙ্কের হিসাব, অনুপস্থিত সংযুক্তি এবং স্ববিরোধ খুঁজে বের করো। কোনো নতুন তথ্য বা নজির বানাবে না। প্রতিটি বিষয় ‘সমস্যা/কেন/কী যাচাই দরকার’ আকারে দাও।\n\nমূল নির্দেশনা:\n"+task+"\n\nপ্রথম খসড়া:\n"+draft)
     used2=[]
     review=ask_ai(review_prompt,skip=(used1[0],),used=used2)
@@ -638,7 +663,9 @@ table{width:100%;border-collapse:collapse;margin-top:12px}th,td{border:1px solid
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
-<div id="lockScreen"><div class="lockCard"><img id="lockPhoto" style="width:84px;height:84px;border-radius:50%;object-fit:cover;display:none;margin:0 auto 10px;border:3px solid #14233b"><h2 style="margin-top:0;color:#14233b">এডভোকেট রাজীব মোল্ল্যা</h2><p id="lockHint" style="font-size:13px;color:#475569">পাসওয়ার্ড দিয়ে প্রবেশ করুন</p><input type="password" id="pinInput" placeholder="আপনার পাসওয়ার্ড" onkeypress="if(event.key==='Enter')document.getElementById('unlBtn').click()"><input type="password" id="setupPass" placeholder="নতুন পাসওয়ার্ড (কমপক্ষে ১০ অক্ষর)" style="display:none"><input type="password" id="setupPass2" placeholder="নতুন পাসওয়ার্ড পুনরায় লিখুন" style="display:none"><button id="unlBtn" class="save" style="width:100%" onclick="var v=document.getElementById('pinInput').value.trim();fetch('/api/unlock',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({p:v})}).then(r=>r.json()).then(d=>{if(d.ok){document.getElementById('lockScreen').style.display='none';if(typeof load==='function')load();}else alert('ভুল পাসওয়ার্ড।');}).catch(()=>alert('সার্ভারের সঙ্গে সংযোগ করা যাচ্ছে না।'))">পাসওয়ার্ড দিয়ে আনলক</button><button id="setupBtn" class="save green" style="width:100%;display:none" onclick="var a=document.getElementById('setupPass').value,b=document.getElementById('setupPass2').value;if(a.length<10||a!==b)return alert('কমপক্ষে ১০ অক্ষর দিন এবং দুই ঘরে একই পাসওয়ার্ড লিখুন।');fetch('/api/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({p:a})}).then(r=>r.json()).then(d=>{if(d.ok){document.getElementById('lockScreen').style.display='none';if(typeof load==='function')load();}else alert(d.error||'সেটআপ ব্যর্থ');})">নতুন পাসওয়ার্ড সেট করুন</button><button class="save green" style="width:100%;margin-top:6px" onclick="alert('এই সংস্করণে প্রকৃত WebAuthn/Touch ID কনফিগার করা নেই; পাসওয়ার্ড ব্যবহার করুন।')">Touch ID (পরীক্ষামূলক নয়)</button></div></div>
+<a href="/aitest" target="_blank" style="display:block;padding:10px;text-align:center;font-weight:bold">AI সংযোগ পরীক্ষা (লগইনের পর চাপুন)</a>
+<a href="/docs" style="display:block;padding:10px;text-align:center;font-weight:bold">আইডি কার্ড ও নিয়োগপত্র (নমুনা ফরম্যাট)</a>
+<div id="lockScreen"><div class="lockCard"><img id="lockPhoto" style="width:84px;height:84px;border-radius:50%;object-fit:cover;display:none;margin:0 auto 10px;border:3px solid #14233b"><h2 style="margin-top:0;color:#14233b">এডভোকেট রাজীব মোল্ল্যা</h2><p id="lockHint" style="font-size:13px;color:#475569">পাসওয়ার্ড দিয়ে প্রবেশ করুন</p><input type="password" id="pinInput" placeholder="আপনার পাসওয়ার্ড" onkeypress="if(event.key==='Enter')document.getElementById('unlBtn').click()"><input type="password" id="setupPass" placeholder="নতুন পাসওয়ার্ড (কমপক্ষে ৪ সংখ্যা)" style="display:none"><input type="password" id="setupPass2" placeholder="নতুন পাসওয়ার্ড পুনরায় লিখুন" style="display:none"><button id="unlBtn" class="save" style="width:100%" onclick="var v=document.getElementById('pinInput').value.trim();fetch('/api/unlock',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({p:v})}).then(r=>r.json()).then(d=>{if(d.ok){document.getElementById('lockScreen').style.display='none';if(typeof load==='function')load();}else alert('ভুল পাসওয়ার্ড।');}).catch(()=>alert('সার্ভারের সঙ্গে সংযোগ করা যাচ্ছে না।'))">পাসওয়ার্ড দিয়ে আনলক</button><button id="setupBtn" class="save green" style="width:100%;display:none" onclick="var a=document.getElementById('setupPass').value,b=document.getElementById('setupPass2').value;if(a.length<4||a!==b)return alert('কমপক্ষে ৪ সংখ্যা দিন এবং দুই ঘরে একই পাসওয়ার্ড লিখুন।');fetch('/api/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({p:a})}).then(r=>r.json()).then(d=>{if(d.ok){document.getElementById('lockScreen').style.display='none';if(typeof load==='function')load();}else alert(d.error||'সেটআপ ব্যর্থ');})">নতুন পাসওয়ার্ড সেট করুন</button><button class="save green" style="width:100%;margin-top:6px" onclick="alert('এই সংস্করণে প্রকৃত WebAuthn/Touch ID কনফিগার করা নেই; পাসওয়ার্ড ব্যবহার করুন।')">Touch ID (পরীক্ষামূলক নয়)</button></div></div>
 
 <div class="top"><div style="display:flex;align-items:center;gap:12px"><img id="topPhoto" style="width:48px;height:48px;border-radius:50%;object-fit:cover;display:none;border:2px solid #fff"><div><h1 style="margin:0;font-size:26px;color:#fde047;letter-spacing:0.5px;text-shadow:1px 1px 2px rgba(0,0,0,.4)">এডভোকেট রাজীব মোল্ল্যা (ADVOCATE RAJIB MOLLA)</h1><div style="color:#e0f2fe;font-size:15.5px;font-weight:600;margin-top:4px">শ্রম আইন, আদালত ও কর্পোরেট কমপ্লায়েন্স অটোমেশন সিস্টেম</div></div></div><button class="save" style="background:#334155" onclick="location.reload()">লক</button></div>
 <div class="box">
@@ -900,7 +927,7 @@ table{width:100%;border-collapse:collapse;margin-top:12px}th,td{border:1px solid
       </div></div>
     <div class="card"><h4>১. মাল্টি-এআই Keys</h4><input type="password" id="oaiKey" placeholder="ChatGPT (OpenAI) API Key"><input type="password" id="cldKey" placeholder="Claude (Anthropic) API Key"><input type="password" id="gemKey" placeholder="Gemini API Key"><input type="password" id="groqKey" placeholder="Groq API Key"><input type="password" id="orKey" placeholder="OpenRouter API Key"><button class="save green" onclick="saveKey()">Keys সংরক্ষণ</button><p><input type="password" id="misKey" placeholder="Mistral API key (ঐচ্ছিক)"><label><input type="checkbox" id="localOnly" style="width:auto"> শুধু লোকাল AI (তথ্য বাইরে যাবে না)</label><label><input type="checkbox" id="freeFirst" style="width:auto" checked> আগে ফ্রি AI: Gemini → Groq → OpenRouter → Ollama</label><label><input type="checkbox" id="paidFallback" style="width:auto"> সব ফ্রি পথ ব্যর্থ হলে Paid API (OpenAI/Claude) অনুমতি দিন</label><button type="button" class="save" onclick="saveAiOpts()">AI পছন্দ সংরক্ষণ</button><p style="font-size:12px;color:#475569">ফ্রি-টিয়ার সীমা/প্রাপ্যতা provider অনুযায়ী বদলায়। 429/quota error হলে ওই provider এক ঘণ্টা এড়িয়ে পরেরটিতে চেষ্টা হবে। ChatGPT/Claude-এর সাধারণ ওয়েব ফ্রি প্ল্যান API key নয়; API ব্যবহার আলাদা বিলিং/শর্তের অধীন।</p></p></div>
     <div class="card"><h4>২. বায়োমেট্রিক লক</h4><p>প্রকৃত সার্ভার-যাচাইকৃত Touch ID/WebAuthn এখনো যুক্ত নয়। নিরাপদ পাসওয়ার্ড ব্যবহার করুন।</p></div>
-    <div class="card"><h4>৩. পাসওয়ার্ড ও মোবাইল পরিবর্তন</h4><input type="password" id="oldPass" placeholder="পূর্বের পাসওয়ার্ড *"><input type="password" id="newPass" placeholder="নতুন পাসওয়ার্ড"><input id="recPhone" placeholder="মোবাইল নম্বর"><button class="save" onclick="changePass()">আপডেট করুন</button> <button type="button" class="save green" onclick="verifyRecPhone()">ভেরিফাই (OTP)</button></button></div>
+    <div class="card"><h4>৩. পাসওয়ার্ড ও মোবাইল পরিবর্তন</h4><input type="password" id="oldPass" placeholder="পূর্বের পাসওয়ার্ড *"><input type="password" id="newPass" placeholder="নতুন পাসওয়ার্ড"><input id="recPhone" placeholder="মোবাইল নম্বর"><button class="save" onclick="changePass()">আপডেট করুন</button> </button></div>
     <div class="card" style="background:#eff6ff;border-color:#93c5fd"><h4>৫. Google Drive ও অফলাইন ডাটা ব্যাকআপ</h4>
       <div class="grid2">
         <div><input id="gClientId" placeholder="Google OAuth Client ID"></div>
@@ -1138,7 +1165,7 @@ function initCv(){const cv=document.getElementById("edCanvas");if(cv.dataset.ps4
 function renderCanvas(forExport=false){if(!edImg.src)return;const cv=document.getElementById("edCanvas"),ctx=cv.getContext("2d");cv.style.display="block";const br=brRange.value,ct=ctRange.value,sm=scanMode.value;brVal.innerText=br;ctVal.innerText=ct;if(isPassport){cv.width=cv.height=300;const s=Math.min(edImg.width,edImg.height);ctx.filter='brightness('+br+'%) contrast('+ct+'%) '+(sm==="none"?"":sm);ctx.drawImage(edImg,(edImg.width-s)/2,(edImg.height-s)/2,s,s,0,0,300,300);}else{const rad=edAngle*Math.PI/180,sw=Math.abs(edAngle)%180!==0;cv.width=sw?edImg.height:edImg.width;cv.height=sw?edImg.width:edImg.height;ctx.save();ctx.translate(cv.width/2,cv.height/2);ctx.rotate(rad);ctx.filter='brightness('+br+'%) contrast('+ct+'%) '+(sm==="none"?"":sm);ctx.drawImage(edImg,-edImg.width/2,-edImg.height/2);ctx.restore();}ctx.filter="none";masks.forEach(m=>{ctx.fillStyle=m.c||"#fff";if(m.pImg)ctx.drawImage(m.pImg,m.x,m.y,m.w,m.h);else if(m.rect)ctx.fillRect(m.x,m.y,m.w,m.h);else{ctx.beginPath();ctx.arc(m.x,m.y,m.r||14,0,Math.PI*2);ctx.fill();}});layers.forEach((l,idx)=>{ctx.save();ctx.globalAlpha=l.opacity??1;if(l.blur&&l.blur>0)ctx.filter="blur("+l.blur+"px)";const cx=l.type==="img"?l.x+l.w/2:l.x+40,cy=l.type==="img"?l.y+l.h/2:l.y-10;if(l.rot){ctx.translate(cx,cy);ctx.rotate((l.rot*Math.PI)/180);ctx.translate(-cx,-cy);}if(l.type==="img"&&l.imgObj){ctx.drawImage(l.imgObj,l.x,l.y,l.w,l.h);if(!forExport&&idx===selIdx){ctx.filter="none";ctx.globalAlpha=1;ctx.strokeStyle="#2563eb";ctx.lineWidth=2;ctx.strokeRect(l.x-3,l.y-3,l.w+6,l.h+6);ctx.fillStyle="#2563eb";ctx.fillRect(l.x+l.w-6,l.y+l.h-6,12,12);}}else if(l.type==="txt"){ctx.font=(l.weight||'700')+' '+l.size+'px sans-serif';ctx.fillStyle=l.color;ctx.fillText(l.text,l.x,l.y);if(!forExport&&idx===selIdx){ctx.filter="none";ctx.globalAlpha=1;const w=ctx.measureText(l.text).width;ctx.strokeStyle="#2563eb";ctx.lineWidth=2;ctx.strokeRect(l.x-4,l.y-l.size,w+8,l.size+8);ctx.fillStyle="#2563eb";ctx.fillRect(l.x+w-2,l.y+2,12,12);}}ctx.restore();});if(!forExport&&cropRect){ctx.save();ctx.strokeStyle="#ef4444";ctx.lineWidth=2;ctx.setLineDash([6,4]);ctx.strokeRect(cropRect.x,cropRect.y,cropRect.w,cropRect.h);ctx.restore();}updateLayerList();if(canvasZoom!==100)setCanvasZoom(canvasZoom);}
 function dlEd(fmt="jpg"){const cv=document.getElementById("edCanvas");if(!edImg.src)return alert("Select photo");renderCanvas(true);const a=document.createElement("a");if(fmt==="png"){a.download="Edit_"+Date.now()+".png";a.href=cv.toDataURL("image/png");}else{const tc=document.createElement("canvas");tc.width=cv.width;tc.height=cv.height;const tctx=tc.getContext("2d");tctx.fillStyle="#ffffff";tctx.fillRect(0,0,tc.width,tc.height);tctx.drawImage(cv,0,0);a.download="Edit_"+Date.now()+".jpg";a.href=tc.toDataURL("image/jpeg",0.92);}a.click();renderCanvas(false);}
 async function smartDriveSync(){const rawCid=(document.getElementById("gClientId")?.value||"").trim(),cid=rawCid.includes(".apps.googleusercontent.com")?rawCid:"",r=await(await fetch("/api/export_backup")).json(),blob=new Blob([JSON.stringify(r,null,2)],{type:"application/json"}),fn="Rajib_Backup_"+new Date().toISOString().slice(0,10)+".json";if(!cid){const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=fn;a.click();alert("Backup downloaded! Opening Google Drive...");window.open("https://drive.google.com/drive/my-drive","_blank");return;}if(typeof googleDriveBackup==="function")return googleDriveBackup();}
-async function verifyRecPhone(){const ph=document.getElementById("recPhone").value.trim();if(!ph)return alert("Enter mobile");const code=Math.floor(1000+Math.random()*9000);const u=prompt("Code for "+ph+" ("+code+"):");if(u==code){await changePass();alert("Verified!");}}
+
 
 function aiRemoveBg(bgHex){
   if(!edImg.src)return alert("আগে মূল ছবি আপলোড করুন");
@@ -1166,7 +1193,7 @@ function makeOvTransparent(){
   const ni=new Image();ni.onload=()=>{l.imgObj=ni;renderCanvas();alert("সিল/স্বাক্ষরের সাদা ব্যাকগ্রাউন্ড স্বচ্ছ করা হয়েছে!");};ni.src=tc.toDataURL("image/png");
 }
 
-function dlEd(){const cv=document.getElementById("edCanvas");if(cv.style.display==="none")return alert("Select photo");renderCanvas(true);const a=document.createElement("a");a.download="Edited_"+Date.now()+".jpg";a.href=cv.toDataURL("image/jpeg",0.9);a.click();renderCanvas(false);}
+
 
 
 
@@ -1331,6 +1358,16 @@ async function askIslamic(){const q=document.getElementById('islamicQuestion').v
 </html>"""
 
 TABLES = ("companies", "employees", "cases", "auto_petitions")
+FAILS, LOCKED = 0, 0
+def sheet_rows(raw):
+    import openpyxl
+    rows = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True).active.iter_rows(values_only=True)
+    head = [str(h or "").strip().lower() for h in next(rows, [])]
+    def f(v):
+        if isinstance(v, datetime): return v.strftime("%d/%m/%Y")
+        if isinstance(v, float) and v.is_integer(): v = int(v)
+        return "" if v is None else str(v).strip()
+    return [{h: f(v) for h, v in zip(head, r) if h} for r in rows if any(v is not None for v in r)]
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def j(self, o):
@@ -1350,7 +1387,7 @@ class H(BaseHTTPRequestHandler):
         if length>25*1024*1024:
             self.send_error(413,"Request too large (25 MB max)"); return False
         path=urlparse(self.path).path
-        if path in ("/","/api/status","/api/setup","/api/unlock","/api/getphoto"): return True
+        if path in ("/","/api/status","/api/setup","/api/unlock","/api/getphoto","/docs"): return True
         cookies={}
         for part in self.headers.get("Cookie","").split(";"):
             if "=" in part:
@@ -1362,6 +1399,11 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         if u.path == "/":
             self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.end_headers(); self.wfile.write(HTML.encode("utf-8"))
+        elif u.path == "/aitest":
+            self.send_response(200); self.send_header("Content-Type", "text/plain; charset=utf-8"); self.end_headers(); self.wfile.write(test_ai().encode())
+        elif u.path == "/docs":
+            with open(os.path.join(BASE_DIR, "nothi.html"), "rb") as f: page = f.read()
+            self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.end_headers(); self.wfile.write(page)
         elif u.path == "/api/status":
             self.j({"needs_setup": not bool(get_setting("password"))})
         elif u.path == "/api/getphoto":
@@ -1422,17 +1464,26 @@ class H(BaseHTTPRequestHandler):
             password=str(d.get("p", ""))
             if get_setting("password"):
                 return self.j({"ok":0,"error":"পাসওয়ার্ড আগে থেকেই সেট করা আছে।"})
-            if len(password)<10: return self.j({"ok":0,"error":"কমপক্ষে ১০ অক্ষরের পাসওয়ার্ড দিন।"})
+            if len(password)<4: return self.j({"ok":0,"error":"কমপক্ষে ৪ সংখ্যাের পাসওয়ার্ড দিন।"})
             con=db(); con.execute("UPDATE settings SET v=? WHERE k='password'",(hash_password(password),)); con.commit(); con.close()
             self.send_response(200); self.send_header("Content-Type","application/json; charset=utf-8")
             secure="; Secure" if self.headers.get("X-Forwarded-Proto","").lower()=="https" else ""
             self.send_header("Set-Cookie",f"sid={TOKEN}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800"+secure); self.end_headers(); self.wfile.write(b'{"ok":true}')
+        elif self.path == "/api/xlsx":
+            mp = parse_multipart(self.headers, self.rfile.read(int(self.headers["Content-Length"])))
+            try: self.j({"rows": sheet_rows(mp["file"][1])})
+            except Exception: self.j({"error": "Excel পড়া যায়নি (.xlsx দিন)"})
         elif self.path == "/api/unlock":
             d = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             pv = str(d.get("p","")).strip().translate(str.maketrans("০১২৩৪৫৬৭৮৯","0123456789"))
             saved = str(get_setting("password")).strip().translate(str.maketrans("০১২৩৪৫৬৭৮৯","0123456789"))
             ok = bool(saved) and not (pv == "1234" and any(h in self.headers.get("Host", "") for h in (".ts.net", ".onrender.com"))) and verify_password(pv, saved)
-            if not ok: time.sleep(2)
+            global FAILS, LOCKED
+            if time.time() < LOCKED: ok = False
+            elif ok: FAILS = 0
+            else:
+                FAILS += 1; time.sleep(2)
+                if FAILS >= 5: LOCKED, FAILS = time.time() + 300, 0
             self.send_response(200); self.send_header("Content-Type", "application/json")
             if ok: self.send_header("Set-Cookie", f"sid={TOKEN}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800" + ("; Secure" if self.headers.get("X-Forwarded-Proto", "").lower()=="https" else ""))
             self.end_headers(); self.wfile.write(json.dumps({"ok": ok}).encode())
@@ -1442,8 +1493,8 @@ class H(BaseHTTPRequestHandler):
             d = json.loads(self.rfile.read(int(self.headers["Content-Length"]))); con = db(); con.execute("UPDATE settings SET v=? WHERE k='photo'", (d.get("img", ""),)); con.commit(); con.close(); self.j({"ok": 1})
         elif self.path == "/api/pass":
             d = json.loads(self.rfile.read(int(self.headers["Content-Length"]))); con = db()
-            if d.get("p") and (len(str(d.get("p"))) < 10 or not verify_password(d.get("old_p", ""), get_setting("password"))):
-                con.close(); return self.j({"ok": 0, "error": "বর্তমান পাসওয়ার্ড ভুল অথবা নতুন পাসওয়ার্ড ১০ অক্ষরের কম।"})
+            if d.get("p") and (len(str(d.get("p"))) < 4 or not verify_password(d.get("old_p", ""), get_setting("password"))):
+                con.close(); return self.j({"ok": 0, "error": "বর্তমান পাসওয়ার্ড ভুল অথবা নতুন পাসওয়ার্ড ৪ অক্ষরের কম।"})
             if d.get("p"): con.execute("UPDATE settings SET v=? WHERE k='password'", (hash_password(d["p"]),))
             if d.get("phone"): con.execute("UPDATE settings SET v=? WHERE k='phone'", (d["phone"],))
             con.commit(); con.close(); self.j({"ok": 1})
